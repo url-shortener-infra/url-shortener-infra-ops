@@ -1,0 +1,176 @@
+services:
+  cassandra:
+    image: cassandra:4.1
+    container_name: url-shortener-cassandra
+    ports:
+      - "9042:9042"
+    environment:
+      - CASSANDRA_CLUSTER_NAME=url_shortener_cluster
+      - CASSANDRA_DC=datacenter1
+      - CASSANDRA_ENDPOINT_SNITCH=GossipingPropertyFileSnitch
+      - MAX_HEAP_SIZE=512M
+      - HEAP_NEWSIZE=128M
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    healthcheck:
+      test: ["CMD", "cqlsh", "-e", "describe keyspaces"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks:
+      - url-shortener-network
+    restart: unless-stopped
+
+  cassandra-init:
+    image: cassandra:4.1
+    container_name: url-shortener-cassandra-init
+    depends_on:
+      cassandra:
+        condition: service_healthy
+    volumes:
+      - ./database/migrations:/migrations:ro
+    command: >
+      bash -c "
+        echo 'Aguardando Cassandra...' &&
+        until cqlsh cassandra -e 'describe cluster' > /dev/null 2>&1; do sleep 5; done;
+
+        # Definindo uma variável para aspas simples para evitar erros de escape
+        Q=\"'\"
+
+        # Cria a tabela de controle
+        cqlsh cassandra -e \"CREATE KEYSPACE IF NOT EXISTS infra_metadata WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};\"
+        cqlsh cassandra -e \"CREATE TABLE IF NOT EXISTS infra_metadata.schema_migrations (script_name TEXT PRIMARY KEY, executed_at TIMESTAMP);\"
+
+        echo 'Verificando migrations pendentes...' &&
+        for f in $$(ls /migrations/*.cql | sort); do
+          filename=$$(basename $$f)
+          
+          # Consulta se já foi executado
+          check_query=\"SELECT script_name FROM infra_metadata.schema_migrations WHERE script_name = $${Q}$${filename}$${Q};\"
+          exists=$$(cqlsh cassandra -e \"$$check_query\" | grep \"$$filename\")
+          
+          if [ -z \"$$exists\" ]; then
+            echo \"Aplicando migration: $$filename\"
+            cqlsh cassandra -f \"$$f\" || exit 1
+            
+            # Registra execução
+            insert_query=\"INSERT INTO infra_metadata.schema_migrations (script_name, executed_at) VALUES ($${Q}$${filename}$${Q}, toTimestamp(now()));\"
+            cqlsh cassandra -e \"$$insert_query\"
+          else
+            echo \"Migration $$filename já aplicada. Pulando...\"
+          fi
+        done
+        echo 'Banco de dados sincronizado!'
+      "
+    networks:
+      - url-shortener-network
+    restart: "no"
+
+  redis:
+    image: redis:7-alpine
+    container_name: url-shortener-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - url-shortener-network
+    restart: unless-stopped
+
+  url-shortener-service:
+    build:
+      context: ../repo-url-shortener-service
+      dockerfile: Dockerfile
+    container_name: url-shortener-service
+    ports:
+      - "3001:3001"
+    environment:
+      - PORT=3001
+      - BASE_URL=http://localhost:3000
+      - CASSANDRA_CONTACT_POINTS=cassandra
+      - CASSANDRA_LOCAL_DC=datacenter1
+      - CASSANDRA_KEYSPACE=url_shortener
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - ID_GENERATOR_STRATEGY=sqids
+      - SQIDS_MIN_LENGTH=4
+      - REDIS_CONSUMER_GROUP=url-shortener-group
+      - REDIS_BLOCK_TIMEOUT=5000
+      - REDIS_BATCH_SIZE=10
+    depends_on:
+      cassandra-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: on-failure
+    networks:
+      - url-shortener-network
+
+  url-redirect-service:
+    build:
+      context: ../repo-url-redirect-service
+      dockerfile: Dockerfile
+    container_name: url-redirect-service
+    ports:
+      - "3002:3002"
+    environment:
+      - PORT=3002
+      - CASSANDRA_CONTACT_POINTS=cassandra
+      - CASSANDRA_LOCAL_DC=datacenter1
+      - CASSANDRA_KEYSPACE=url_shortener
+      - REDIS_ENABLED=true
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - CACHE_TTL=3600
+      - REDIS_STREAM_MAX_LENGTH=10000
+    depends_on:
+      cassandra-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: on-failure
+    networks:
+      - url-shortener-network
+
+  api-gateway:
+    build:
+      context: ../repo-url-shortener-api-gateway
+      dockerfile: Dockerfile
+    container_name: url-shortener-api-gateway
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - SHORTENER_SERVICE_URL=http://url-shortener-service:3001
+      - REDIRECT_SERVICE_URL=http://url-redirect-service:3002
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - RATE_LIMIT_ENABLED=false
+      - RATE_LIMIT_GLOBAL=100000
+      - RATE_LIMIT_CREATE=100000
+      - RATE_LIMIT_REDIRECT=100000
+    depends_on:
+      - url-shortener-service
+      - url-redirect-service
+      - redis
+    restart: on-failure
+    networks:
+      - url-shortener-network
+
+networks:
+  url-shortener-network:
+    driver: bridge
+    name: url-shortener-network
+
+volumes:
+  cassandra_data:
+    name: url-shortener-cassandra-data
+  redis_data:
+    name: url-shortener-redis-data

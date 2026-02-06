@@ -1,0 +1,12 @@
+*.summary.json
+*.report.html
+*.csv
+
+results.bin
+
+.env
+*.log
+
+.DS_Store
+.vscode/
+.idea/
